@@ -149,7 +149,7 @@ class Questrade:
         """
         url = TOKEN_URL + str(self.access_code)
         log.info("Getting access token...")
-        data = requests.get(url)
+        data = self.session.get(url)
         data.raise_for_status()
         response = data.json()
 
@@ -209,7 +209,7 @@ class Questrade:
 
         url = TOKEN_URL + str(old_access_token["refresh_token"])
         log.info("Refreshing access token...")
-        data = requests.get(url)
+        data = self.session.get(url)
         data.raise_for_status()
         response = data.json()
 
