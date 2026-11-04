@@ -2,9 +2,16 @@
 """
 
 from unittest import mock
+from urllib3.util.retry import Retry
+from urllib3.exceptions import ConnectTimeoutError
+from urllib3.response import HTTPResponse
+from urllib3.exceptions import NewConnectionError
+from urllib3.util.retry import Retry
+from requests import Session
 
 import pytest
-from requests import Session
+import requests
+import io
 
 from qtrade import Questrade
 
@@ -343,9 +350,13 @@ class MockResponse:
 
 def mocked_access_token_requests_get(*args, **kwargs):
     """mocking access token requests get method"""
-    if args[0] == TOKEN_URL + "hunter2":
+    # If patching Session.get, args[0] is the Session instance, args[1] is the URL.
+    # If patching requests.get, args[0] is the URL.
+    url = args[1] if len(args) > 1 and isinstance(args[0], Session) else args[0]
+    
+    if url == TOKEN_URL + "hunter2":
         return MockResponse(VALID_ACCESS_TOKEN, 200)
-    elif args[0] == TOKEN_URL + "hunter3":
+    elif url == TOKEN_URL + "hunter3":
         return MockResponse(INVALID_ACCESS_TOKEN, 200)
     else:
         return MockResponse(None, 404)
@@ -456,7 +467,7 @@ def mocked_option_chain_get(*args, **kwargs):
 ### TEST FUNCTIONS ###
 
 
-@mock.patch("qtrade.questrade.requests.get", side_effect=mocked_access_token_requests_get)
+@mock.patch.object(Session, "get", side_effect=mocked_access_token_requests_get)
 def test_del_method_session_close(mock_get):
     """ "This function tests the successful session closing."""
     with mock.patch.object(Session, "close") as mock_close:
@@ -465,7 +476,7 @@ def test_del_method_session_close(mock_get):
         mock_close.assert_called_once()
 
 
-@mock.patch("qtrade.questrade.requests.get", side_effect=mocked_access_token_requests_get)
+@mock.patch.object(Session, "get", side_effect=mocked_access_token_requests_get)
 def test_get_access_token(mock_get):
     """This function tests the get access token method."""
     qtrade = Questrade(access_code="hunter2")
@@ -500,7 +511,7 @@ def test_init_via_incomplete_yaml():
 
 
 @mock.patch("builtins.open", mock.mock_open(read_data=ACCESS_TOKEN_YAML))
-@mock.patch("qtrade.questrade.requests.get", side_effect=mocked_access_token_requests_get)
+@mock.patch.object(Session, "get", side_effect=mocked_access_token_requests_get)
 def test_refresh_token_yaml(mock_get):
     """This function tests the refresh token method by using the yaml."""
     qtrade = Questrade(token_yaml="access_token.yml")
@@ -512,7 +523,7 @@ def test_refresh_token_yaml(mock_get):
 
 
 @mock.patch("builtins.open", mock.mock_open(read_data=ACCESS_TOKEN_YAML))
-@mock.patch("qtrade.questrade.requests.get", side_effect=mocked_access_token_requests_get)
+@mock.patch.object(Session, "get", side_effect=mocked_access_token_requests_get)
 def test_refresh_token_non_yaml(mock_get):
     """This function tests the refresh token method without yaml use."""
     qtrade = Questrade(token_yaml="access_token.yml")
@@ -654,3 +665,117 @@ def test_get_option_chain(mock_get):
     option_chain_data = qtrade.get_option_chain("XYZ")
     assert len(option_chain_data) == 1
     assert len(option_chain_data["options"]) == 1
+
+### TEST FUNCTIONS FOR RETRY BEHAVIOR ###
+
+@mock.patch.object(Session, "get", side_effect=mocked_access_token_requests_get)
+def test_retry_configuration(mock_get):
+    """Test that the HTTPAdapter is correctly mounted with the expected Retry configuration."""
+    # Initialize with custom retry parameters to verify they are passed correctly
+    qtrade = Questrade(access_code="hunter2", retries=5, backoff_factor=0.5)
+    
+    # Check that adapters are mounted for both http and https
+    assert 'http://' in qtrade.session.adapters
+    assert 'https://' in qtrade.session.adapters
+    
+    http_adapter = qtrade.session.adapters['http://']
+    https_adapter = qtrade.session.adapters['https://']
+    
+    # Check that the adapter has a Retry configuration
+    assert isinstance(http_adapter.max_retries, Retry)
+    assert isinstance(https_adapter.max_retries, Retry)
+    
+    # Verify the specific retry settings match the PR implementation
+    retry_config = http_adapter.max_retries
+    assert retry_config.total == 5
+    assert retry_config.read == 5
+    assert retry_config.connect == 5
+    assert retry_config.backoff_factor == 0.5
+    assert retry_config.allowed_methods is False  # Ensures POST requests are also retried
+    assert retry_config.status_forcelist == [500, 502, 503, 504]
+
+
+@mock.patch('urllib3.connectionpool.HTTPSConnectionPool._make_request')
+def test_retry_behavior_on_token_fetch_connection_failure(mock_make_request):
+    """Test that the retry mechanism retries on connection failures during initial token fetch."""
+    call_count = 0
+    def make_request_side_effect(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            raise NewConnectionError(None, "Temporary DNS failure")
+        else:
+            # Return a valid HTTPResponse with a BytesIO body so requests can read it
+            return HTTPResponse(
+                body=io.BytesIO(b'{"access_token": "test_token", "api_server": "https://test.api", "expires_in": 1234, "refresh_token": "test_refresh", "token_type": "Bearer"}'),
+                status=200,
+                headers={},
+                preload_content=False,
+                decode_content=True,
+                original_response=mock.MagicMock()
+            )
+    
+    mock_make_request.side_effect = make_request_side_effect
+    
+    # Initialize Questrade with 2 retries (1 initial attempt + 2 retries = 3 total calls)
+    # Because you updated to self.session.get(), this will now trigger the retry loop!
+    qtrade = Questrade(access_code="test_code", retries=2, backoff_factor=0.01)
+    
+    # Verify _make_request was called exactly 3 times
+    assert mock_make_request.call_count == 3
+    assert qtrade.access_token["access_token"] == "test_token"
+
+
+@mock.patch('urllib3.connectionpool.HTTPSConnectionPool._make_request')
+def test_retry_exhausted_on_connection_failure(mock_make_request):
+    """Test that an exception is raised when retries are exhausted on persistent failures."""
+    import requests
+    
+    def make_request_side_effect(*args, **kwargs):
+        raise NewConnectionError(None, "Persistent connection failure")
+    
+    mock_make_request.side_effect = make_request_side_effect
+    
+    # Initialize Questrade with 1 retry (1 initial attempt + 1 retry = 2 total calls)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        Questrade(access_code="test_code", retries=1, backoff_factor=0.01)
+        
+    # Verify _make_request was called exactly 2 times before giving up
+    assert mock_make_request.call_count == 2
+
+
+@mock.patch('urllib3.connectionpool.HTTPSConnectionPool._make_request')
+def test_retry_behavior_on_server_error(mock_make_request):
+    """Test that the retry mechanism retries on 500-level server errors as per status_forcelist."""
+    call_count = 0
+    def make_request_side_effect(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return HTTPResponse(
+                body=io.BytesIO(b'Service Unavailable'),
+                status=503,
+                headers={},
+                preload_content=False,
+                decode_content=True,
+                original_response=mock.MagicMock()
+            )
+        else:
+            return HTTPResponse(
+                body=io.BytesIO(b'{"access_token": "test_token", "api_server": "https://test.api", "expires_in": 1234, "refresh_token": "test_refresh", "token_type": "Bearer"}'),
+                status=200,
+                headers={},
+                preload_content=False,
+                decode_content=True,
+                original_response=mock.MagicMock()
+            )
+    
+    mock_make_request.side_effect = make_request_side_effect
+    
+    # Initialize Questrade with 1 retry
+    qtrade = Questrade(access_code="test_code", retries=1, backoff_factor=0.01)
+    
+    # Verify _make_request was called exactly 2 times (1 initial + 1 retry)
+    assert mock_make_request.call_count == 2
+    assert qtrade.access_token["access_token"] == "test_token"
+
